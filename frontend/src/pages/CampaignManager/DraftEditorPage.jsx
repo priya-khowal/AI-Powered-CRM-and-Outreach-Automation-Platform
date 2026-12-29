@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { Badge } from '../../components/ui/Badge'
 import { Spinner } from '../../components/feedback/Spinner'
 import { createDraft, draftsUseMocks, fetchDraft, updateDraft } from '../../api/drafts'
@@ -20,20 +20,38 @@ function getDraftContext(draft) {
 }
 
 export default function DraftEditorPage() {
-  const [searchParams] = useSearchParams()
+  const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
   const draftId = searchParams.get('draftId')
   const campaignId = searchParams.get('campaignId')
   const opportunityId = searchParams.get('opportunityId')
   const recipientContactMethodId = searchParams.get('recipientContactMethodId')
   const tone = searchParams.get('tone') || 'hr'
 
+  const hasAnyCampaignParam = Boolean(campaignId || opportunityId || recipientContactMethodId)
+  const hasCompleteCampaignContext = Boolean(campaignId && opportunityId && recipientContactMethodId)
+  const missingContext = !draftId && !hasCompleteCampaignContext
+  const missingCampaignFields = [
+    !campaignId && 'campaignId',
+    !opportunityId && 'opportunityId',
+    !recipientContactMethodId && 'recipientContactMethodId'
+  ].filter(Boolean)
+
   const [draft, setDraft] = useState(null)
-  const [loading, setLoading] = useState(true)
+  const [editorSessionKey, setEditorSessionKey] = useState(0)
+  const [loading, setLoading] = useState(!missingContext)
   const [pageError, setPageError] = useState('')
   const requestSequence = useRef(0)
   const pendingGeneration = useRef({ key: null, promise: null })
+  const lastGeneratedDraftIdRef = useRef(null)
 
   const loadDraft = useCallback(async () => {
+    if (missingContext) {
+      setLoading(false)
+      setPageError('')
+      setDraft(null)
+      return
+    }
     const requestId = ++requestSequence.current
     setLoading(true)
     setPageError('')
@@ -41,7 +59,7 @@ export default function DraftEditorPage() {
       let result
       if (draftId) {
         result = await fetchDraft(draftId)
-      } else if (campaignId && opportunityId && recipientContactMethodId) {
+      } else {
         const generationKey = [campaignId, opportunityId, recipientContactMethodId, tone].join(':')
         if (pendingGeneration.current.key !== generationKey) {
           pendingGeneration.current = {
@@ -50,12 +68,11 @@ export default function DraftEditorPage() {
           }
         }
         result = await pendingGeneration.current.promise
-      } else {
-        throw new Error(
-          'Draft context is missing. Open this screen with draftId, or provide campaignId, opportunityId and recipientContactMethodId from the campaign workflow.'
-        )
       }
-      if (requestId === requestSequence.current) setDraft(result)
+      if (requestId === requestSequence.current) {
+        setDraft(result)
+        setEditorSessionKey((k) => k + 1)
+      }
     } catch (error) {
       // Allow a failed create request to be retried instead of reusing its
       // rejected promise on the next attempt.
@@ -67,16 +84,40 @@ export default function DraftEditorPage() {
     } finally {
       if (requestId === requestSequence.current) setLoading(false)
     }
-  }, [draftId, campaignId, opportunityId, recipientContactMethodId, tone])
+  }, [missingContext, draftId, campaignId, opportunityId, recipientContactMethodId, tone])
 
   useEffect(() => {
+    if (draftId && draftId === lastGeneratedDraftIdRef.current) {
+      return
+    }
+    lastGeneratedDraftIdRef.current = null
     loadDraft()
     return () => { requestSequence.current += 1 }
-  }, [loadDraft])
+  }, [draftId, loadDraft])
 
   async function handleSave({ draft_id, subject, body }) {
     const updated = await updateDraft({ draftId: draft_id, subject, body })
     setDraft((current) => current ? { ...current, ...updated } : updated)
+    return updated
+  }
+
+  function handleDraftGenerated(next) {
+    lastGeneratedDraftIdRef.current = next.draft_id
+    setDraft(next)
+    const nextParams = new URLSearchParams(searchParams)
+    nextParams.set('draftId', next.draft_id)
+    setSearchParams(nextParams, { replace: true })
+  }
+
+  function handleContinue(payload) {
+    navigate('/campaigns/approval', {
+      state: {
+        ...payload,
+        campaign_id: draft?.campaign_id || campaignId || undefined,
+        opportunity_id: draft?.opportunity_id || opportunityId || undefined,
+        recipient_contact_method_id: draft?.recipient_contact_method_id || recipientContactMethodId || undefined
+      }
+    })
   }
 
   const context = getDraftContext(draft)
@@ -85,14 +126,22 @@ export default function DraftEditorPage() {
     <div style={{ padding: 'var(--space-6)', maxWidth: '1440px', margin: '0 auto' }}>
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 'var(--space-3)', marginBottom: 'var(--space-4)' }}>
         <div>
-          <Link to="/campaigns" style={{ color: 'var(--color-primary)', fontSize: '13px', textDecoration: 'none' }}>
-            ← Campaign Manager
+          <Link to="/pipeline" style={{ color: 'var(--color-primary)', fontSize: '13px', textDecoration: 'none' }}>
+            ← Lead Pipeline
           </Link>
           <h1 style={{ margin: '8px 0 0', fontSize: '22px', color: 'var(--color-text-main)' }}>AI Draft Review &amp; Editor</h1>
         </div>
-        <Badge variant={draftsUseMocks ? 'warning' : 'success'}>
-          {draftsUseMocks ? 'Mock fallback enabled' : 'Backend API mode'}
-        </Badge>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 'var(--space-2)' }}>
+          <Link to="/campaigns/approval" style={{ color: 'var(--color-primary)', fontSize: '13px', textDecoration: 'none' }}>
+            Approval Screen →
+          </Link>
+          <Link to="/campaigns/outcomes" style={{ color: 'var(--color-primary)', fontSize: '13px', textDecoration: 'none' }}>
+            Outcomes →
+          </Link>
+          <Badge variant={draftsUseMocks ? 'warning' : 'success'}>
+            {draftsUseMocks ? 'Mock fallback enabled' : 'Backend API mode'}
+          </Badge>
+        </div>
       </div>
 
       {loading && (
@@ -101,16 +150,53 @@ export default function DraftEditorPage() {
         </div>
       )}
 
-      {!loading && pageError && (
+      {!loading && missingContext && (
+        <div
+          role="status"
+          data-testid="draft-missing-context"
+          style={{
+            padding: '24px',
+            backgroundColor: 'var(--color-bg-surface)',
+            border: '1px solid var(--color-border)',
+            borderRadius: 'var(--radius-md)',
+            color: 'var(--color-text-main)'
+          }}
+        >
+          <h2 style={{ margin: '0 0 8px', fontSize: '18px' }}>
+            {hasAnyCampaignParam ? 'Incomplete draft context' : 'No draft selected yet'}
+          </h2>
+          <p style={{ margin: '0 0 12px', fontSize: '14px', color: 'var(--color-text-muted)' }}>
+            {hasAnyCampaignParam
+              ? `Missing required query parameter${missingCampaignFields.length === 1 ? '' : 's'}: ${missingCampaignFields.join(', ')}.`
+              : 'Open this screen from the campaign workflow with a draftId, or provide campaignId, opportunityId, and recipientContactMethodId to generate a new draft.'}
+          </p>
+          <p style={{ margin: '0 0 16px', fontSize: '13px', color: 'var(--color-text-muted)' }}>
+            Example: <code>/campaigns?draftId=&lt;draft-uuid&gt;</code>
+          </p>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-3)', fontSize: '14px' }}>
+            <Link to="/pipeline" style={{ color: 'var(--color-primary)', textDecoration: 'none' }}>
+              Go to Lead Pipeline
+            </Link>
+            <Link to="/campaigns/approval" style={{ color: 'var(--color-primary)', textDecoration: 'none' }}>
+              Open Campaign Approval (FE-23)
+            </Link>
+            <Link to="/campaigns/outcomes" style={{ color: 'var(--color-primary)', textDecoration: 'none' }}>
+              Open Campaign Outcomes (FE-25)
+            </Link>
+          </div>
+        </div>
+      )}
+
+      {!loading && !missingContext && pageError && (
         <div role="alert" style={{ padding: '16px', border: '1px solid var(--color-danger)', borderRadius: 'var(--radius-md)', color: 'var(--color-text-main)' }}>
           <p style={{ marginTop: 0 }}>{pageError}</p>
           <button type="button" onClick={loadDraft} style={{ cursor: 'pointer' }}>Retry</button>
         </div>
       )}
 
-      {!loading && draft && (
+      {!loading && !missingContext && draft && (
         <DraftEditor
-          key={draft.draft_id}
+          key={editorSessionKey}
           draft={draft}
           initialEdits={
             typeof draft.edited_subject === 'string' && typeof draft.edited_body === 'string'
@@ -124,6 +210,8 @@ export default function DraftEditorPage() {
           recipientContactMethodId={draft.recipient_contact_method_id || recipientContactMethodId}
           tone={tone}
           onSave={handleSave}
+          onDraftGenerated={handleDraftGenerated}
+          onContinue={handleContinue}
         />
       )}
     </div>

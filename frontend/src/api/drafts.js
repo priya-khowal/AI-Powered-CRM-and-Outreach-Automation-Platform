@@ -27,7 +27,16 @@ const MOCK_DRAFT = {
 const mockDrafts = new Map([[MOCK_DRAFT.draft_id, structuredClone(MOCK_DRAFT)]])
 
 function normalizeDraft(draft) {
-  if (!draft || typeof draft !== 'object' || !draft.draft_id || !draft.ai_output) {
+  if (
+    !draft ||
+    typeof draft !== 'object' ||
+    typeof draft.draft_id !== 'string' ||
+    !draft.draft_id.trim() ||
+    !draft.ai_output ||
+    typeof draft.ai_output !== 'object' ||
+    typeof draft.ai_output.subject !== 'string' ||
+    typeof draft.ai_output.body !== 'string'
+  ) {
     throw new Error('The draft API returned an invalid response.')
   }
   return draft
@@ -68,21 +77,23 @@ export async function createDraft({ campaignId, opportunityId, recipientContactM
 
 export async function updateDraft({ draftId, subject, body }) {
   if (!draftId) throw new Error('A draft ID is required to save edits.')
-  if (typeof subject !== 'string' || !subject.trim() || subject.length > 80) {
+  const trimmedSubject = typeof subject === 'string' ? subject.trim() : ''
+  const trimmedBody = typeof body === 'string' ? body.trim() : ''
+  if (!trimmedSubject || trimmedSubject.length > 80) {
     throw new Error('Subject must contain 1–80 characters.')
   }
-  if (typeof body !== 'string' || !body.trim()) {
+  if (!trimmedBody) {
     throw new Error('Email body cannot be empty.')
   }
   if (USE_MOCKS) {
     const existing = mockDrafts.get(draftId) || { ...structuredClone(MOCK_DRAFT), draft_id: draftId }
-    const updated = { ...existing, edited_subject: subject, edited_body: body }
+    const updated = { ...existing, edited_subject: trimmedSubject, edited_body: trimmedBody }
     mockDrafts.set(draftId, updated)
     return structuredClone(updated)
   }
   return normalizeDraft(await apiClient(`/drafts/${encodeURIComponent(draftId)}`, {
     method: 'PATCH',
-    body: JSON.stringify({ subject, body })
+    body: JSON.stringify({ subject: trimmedSubject, body: trimmedBody })
   }))
 }
 

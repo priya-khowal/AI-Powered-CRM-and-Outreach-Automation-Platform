@@ -80,5 +80,19 @@ describe('FE-22 draft API service', () => {
   it('rejects malformed draft API responses', async () => {
     apiClient.mockResolvedValue({ draft_id: 'missing-ai-output' })
     await expect(fetchDraft('missing-ai-output')).rejects.toThrow('The draft API returned an invalid response.')
+
+    apiClient.mockResolvedValue({ draft_id: 'bad-ai-output', ai_output: { subject: 123, body: 'ok' } })
+    await expect(fetchDraft('bad-ai-output')).rejects.toThrow('The draft API returned an invalid response.')
+  })
+
+  it('trims leading and trailing whitespace before sending PATCH updates', async () => {
+    apiClient.mockResolvedValue({ ...draft, edited_subject: 'Trimmed', edited_body: 'Trimmed body' })
+
+    await updateDraft({ draftId: draft.draft_id, subject: '  Trimmed  ', body: '  Trimmed body  ' })
+
+    expect(apiClient).toHaveBeenCalledWith(`/drafts/${draft.draft_id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ subject: 'Trimmed', body: 'Trimmed body' })
+    })
   })
 })
