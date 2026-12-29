@@ -32,6 +32,7 @@ from typing import Dict, List, Optional, Tuple, Type
 import psycopg
 
 from automation.scrapers.base import BaseScraper
+from automation.scrapers.sources.startup_feed import StartupFeedScraper
 
 logger = logging.getLogger(__name__)
 
@@ -392,3 +393,7 @@ def run_scraper(
     )
     instance = scraper_cls(source_id=key, base_url=base_url)
     return instance.run()
+
+
+# Register the startup feed scraper.
+register_scraper("startups", StartupFeedScraper)
