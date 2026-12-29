@@ -26,11 +26,13 @@ import { diffWords } from './draftDiff'
  *                    (POST /campaigns/{id}/drafts) when onRegenerate is not given.
  *  - onSave({ draft_id, subject, body }):           called by "Save Edits"
  *  - onRegenerate():  Promise<DraftResponse>        overrides the default API call
+ *  - onDraftGenerated(draft):                       called when a new draft is generated
  *  - onContinue({ draft_id, subject, body, was_edited, acknowledged_warnings }):
  *                    called by "Continue to Approval" (consumed by FE-23)
  */
 
 const SUBJECT_MAX = 80
+const EDITABLE_STATUSES = new Set(['generated', 'needs_review'])
 
 function DiffText({ before, after, label }) {
   const parts = useMemo(() => diffWords(before, after), [before, after])
@@ -157,6 +159,7 @@ export function DraftEditor({
   tone = 'hr',
   onSave,
   onRegenerate,
+  onDraftGenerated,
   onContinue
 }) {
   // The AI's text lives in `draft` and is NEVER mutated by typing.
@@ -173,10 +176,12 @@ export function DraftEditor({
   const [isRegenerating, setIsRegenerating] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
   const [error, setError] = useState(null)
+  const [errorAction, setErrorAction] = useState(null) // 'save' | 'regenerate' | null
   const [statusMessage, setStatusMessage] = useState('')
 
   const ai = draft.ai_output
   const original = { subject: ai.subject, body: ai.body }
+  const isEditable = !draft.status || EDITABLE_STATUSES.has(draft.status)
 
   const knownFactIds = useMemo(() => new Set(facts.map((f) => f.fact_id)), [facts])
 
@@ -202,14 +207,19 @@ export function DraftEditor({
   }, [ai, knownFactIds])
 
   const openWarnings = warnings.filter((w) => !acknowledged[w.id])
-  const subjectTooLong = subject.length > SUBJECT_MAX
-  const subjectEmpty = subject.trim() === ''
-  const bodyEmpty = body.trim() === ''
+  const trimmedSubject = subject.trim()
+  const trimmedBody = body.trim()
+  const subjectTooLong = trimmedSubject.length > SUBJECT_MAX
+  const subjectEmpty = trimmedSubject === ''
+  const bodyEmpty = trimmedBody === ''
   const hasUnsavedEdits = subject !== saved.subject || body !== saved.body
   const wasEdited = subject !== original.subject || body !== original.body
-  const canSave = hasUnsavedEdits && !subjectTooLong && !subjectEmpty && !bodyEmpty
+  const canSave = isEditable && hasUnsavedEdits && !subjectTooLong && !subjectEmpty && !bodyEmpty && !isSaving && !isRegenerating
 
   const approvalBlockers = []
+  if (!isEditable) {
+    approvalBlockers.push(`draft status is "${draft.status}" (read-only)`)
+  }
   if (openWarnings.length > 0) {
     approvalBlockers.push(`${openWarnings.length} open warning${openWarnings.length === 1 ? '' : 's'} to acknowledge`)
   }
@@ -220,37 +230,66 @@ export function DraftEditor({
   if (isSaving) approvalBlockers.push('draft edits are being saved')
   const canContinue = approvalBlockers.length === 0
 
+  const retryHandler =
+    errorAction === 'save'
+      ? canSave
+        ? handleSave
+        : undefined
+      : errorAction === 'regenerate'
+        ? isEditable
+          ? handleRegenerateClick
+          : undefined
+        : undefined
+
   function applyDraft(next) {
     setDraft(next)
     setSubject(next.ai_output.subject)
     setBody(next.ai_output.body)
     setSaved({ subject: next.ai_output.subject, body: next.ai_output.body })
     setAcknowledged({}) // new AI output = new warnings, review them again
+    setError(null)
+    setErrorAction(null)
     setView('edit')
   }
 
   async function handleSave() {
-    if (!canSave || isSaving || isRegenerating) return
+    if (!canSave) return
     if (typeof onSave !== 'function') {
       setError('Draft saving is not configured. Please open this editor from the campaign workflow.')
+      setErrorAction(null)
       return
     }
     setIsSaving(true)
     setError(null)
+    setErrorAction(null)
     try {
-      await onSave({ draft_id: draft.draft_id, subject, body })
-      setSaved({ subject, body })
+      const updated = await onSave({
+        draft_id: draft.draft_id,
+        subject: trimmedSubject,
+        body: trimmedBody
+      })
+      const persistedSubject = typeof updated?.edited_subject === 'string' ? updated.edited_subject : trimmedSubject
+      const persistedBody = typeof updated?.edited_body === 'string' ? updated.edited_body : trimmedBody
+      setSubject(persistedSubject)
+      setBody(persistedBody)
+      setSaved({ subject: persistedSubject, body: persistedBody })
+      if (updated && typeof updated === 'object') {
+        setDraft((current) => ({ ...current, ...updated }))
+      }
       setStatusMessage('Edits saved to the backend.')
     } catch (err) {
       setError(err?.message || 'Could not save your edits. Please try again.')
+      setErrorAction('save')
     } finally {
       setIsSaving(false)
     }
   }
 
   async function runRegenerate() {
+    if (!isEditable) return
     setConfirmRegenerate(false)
     setError(null)
+    setErrorAction(null)
     setStatusMessage('')
     setIsRegenerating(true)
     try {
@@ -262,23 +301,29 @@ export function DraftEditor({
       } else {
         throw new Error('Cannot regenerate without campaign, opportunity and recipient contact method IDs.')
       }
+      if (!next?.ai_output || typeof next.ai_output.subject !== 'string' || typeof next.ai_output.body !== 'string') {
+        throw new Error('The draft API returned an invalid response.')
+      }
       applyDraft(next)
+      onDraftGenerated?.(next)
       setStatusMessage('New draft generated. Please review the warnings again.')
     } catch (err) {
       setError(err?.message || 'Could not regenerate the draft. Please try again.')
+      setErrorAction('regenerate')
     } finally {
       setIsRegenerating(false)
     }
   }
 
   function handleRegenerateClick() {
+    if (!isEditable) return
     // Never silently throw away human work.
     if (wasEdited) setConfirmRegenerate(true)
     else runRegenerate()
   }
 
   function handleContinue() {
-    if (!canContinue) return
+    if (!canContinue || !isEditable) return
     if (onContinue) {
       onContinue({
         draft_id: draft.draft_id,
@@ -310,15 +355,36 @@ export function DraftEditor({
           </p>
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-2)' }} data-testid="draft-meta">
+          {draft.status && (
+            <Badge variant={isEditable ? 'info' : 'warning'}>Status: {draft.status}</Badge>
+          )}
           <Badge variant="info">Model: {draft.model}</Badge>
           <Badge variant="neutral">Prompt: {draft.prompt_version}</Badge>
           <Badge variant="neutral">Draft: {draft.draft_id}</Badge>
         </div>
       </div>
 
+      {!isEditable && (
+        <div
+          role="note"
+          data-testid="draft-readonly-banner"
+          style={{
+            marginBottom: 'var(--space-4)',
+            padding: '12px 16px',
+            backgroundColor: 'var(--color-score-medium-bg)',
+            border: '1px solid var(--color-score-medium)',
+            borderRadius: 'var(--radius-md)',
+            color: 'var(--color-text-main)',
+            fontSize: '13px'
+          }}
+        >
+          This draft has status <strong>{draft.status}</strong> and is read-only. Only <code>generated</code> or <code>needs_review</code> drafts can be edited.
+        </div>
+      )}
+
       {error && (
         <div style={{ marginBottom: 'var(--space-4)' }}>
-          <ErrorBanner message={error} />
+          <ErrorBanner message={error} onRetry={retryHandler} />
         </div>
       )}
 
@@ -376,7 +442,7 @@ export function DraftEditor({
             }}
           >
             <h3 id="draft-editor-title" style={{ ...sectionTitleStyle, marginBottom: 0 }}>
-              AI draft (editable)
+              {isEditable ? 'AI draft (editable)' : 'AI draft (read-only)'}
             </h3>
             <div role="group" aria-label="Draft view" style={{ display: 'flex', gap: 'var(--space-2)' }}>
               <Button
@@ -408,7 +474,9 @@ export function DraftEditor({
                   id="draft-subject"
                   type="text"
                   value={subject}
+                  readOnly={!isEditable}
                   onChange={(e) => {
+                    if (!isEditable) return
                     setSubject(e.target.value)
                     setStatusMessage('')
                   }}
@@ -416,6 +484,7 @@ export function DraftEditor({
                   aria-describedby="draft-subject-count"
                   style={{
                     ...inputStyle,
+                    backgroundColor: isEditable ? 'var(--color-bg-surface)' : 'var(--color-bg-subtle)',
                     borderColor: subjectTooLong || subjectEmpty ? 'var(--color-danger)' : 'var(--color-border)'
                   }}
                 />
@@ -427,7 +496,7 @@ export function DraftEditor({
                     color: subjectTooLong ? 'var(--color-danger)' : 'var(--color-text-muted)'
                   }}
                 >
-                  {subject.length}/{SUBJECT_MAX} characters
+                  {trimmedSubject.length}/{SUBJECT_MAX} characters
                   {subjectTooLong ? ' - subject is too long' : ''}
                 </div>
               </div>
@@ -439,13 +508,20 @@ export function DraftEditor({
                 <textarea
                   id="draft-body"
                   value={body}
+                  readOnly={!isEditable}
                   onChange={(e) => {
+                    if (!isEditable) return
                     setBody(e.target.value)
                     setStatusMessage('')
                   }}
                   rows={14}
                   aria-invalid={bodyEmpty}
-                  style={{ ...inputStyle, lineHeight: 1.6, resize: 'vertical' }}
+                  style={{
+                    ...inputStyle,
+                    backgroundColor: isEditable ? 'var(--color-bg-surface)' : 'var(--color-bg-subtle)',
+                    lineHeight: 1.6,
+                    resize: 'vertical'
+                  }}
                 />
               </div>
             </>
@@ -477,10 +553,10 @@ export function DraftEditor({
 
           {/* Actions */}
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-2)', marginTop: 'var(--space-4)' }}>
-            <Button onClick={handleSave} disabled={!canSave || isSaving || isRegenerating}>
+            <Button onClick={handleSave} disabled={!canSave}>
               {isSaving ? 'Saving...' : 'Save Edits'}
             </Button>
-            <Button variant="secondary" onClick={handleRegenerateClick} disabled={isRegenerating || isSaving}>
+            <Button variant="secondary" onClick={handleRegenerateClick} disabled={!isEditable || isRegenerating || isSaving}>
               Regenerate Draft
             </Button>
             {isSaving && <Spinner size={18} />}
@@ -592,7 +668,11 @@ export function DraftEditor({
                         <input
                           type="checkbox"
                           checked={checked}
-                          onChange={(e) => setAcknowledged((prev) => ({ ...prev, [w.id]: e.target.checked }))}
+                          disabled={!isEditable}
+                          onChange={(e) => {
+                            if (!isEditable) return
+                            setAcknowledged((prev) => ({ ...prev, [w.id]: e.target.checked }))
+                          }}
                           style={{ marginTop: '3px' }}
                         />
                         <span>
