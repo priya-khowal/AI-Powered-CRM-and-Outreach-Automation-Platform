@@ -32,6 +32,10 @@ import { diffWords } from './draftDiff'
 
 const SUBJECT_MAX = 80
 
+/* ------------------------------------------------------------------ */
+/* Word-level diff (no external library: package.json is lead-only)    */
+/* ------------------------------------------------------------------ */
+
 function DiffText({ before, after, label }) {
   const parts = useMemo(() => diffWords(before, after), [before, after])
   return (

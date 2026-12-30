@@ -142,7 +142,7 @@ def _validate(raw: Any):
 )
 def scraper_ingest(payload: ScraperIngestPayload):
     """
-    Ingests a batch of scraped records.
+    Ingest a batch of scraped records.
 
     Validates records individually, deduplicates them,
     and inserts or updates organizations and opportunities
@@ -237,14 +237,27 @@ def scraper_ingest(payload: ScraperIngestPayload):
 
         # 2a. Find existing opportunities by identifier or URL.
         cur.execute(
-            """SELECT id, source_id, source_identifier, source_url, title,
-                      event_location, event_start_date, event_end_date,
-                      registration_deadline
-               FROM opportunities
-               WHERE (source_id = %s AND source_identifier = ANY(%s))
-                  OR source_url = ANY(%s)""",
-            (source_id, [i.source_identifier for i in items],
-             [i.source_url for i in items]),
+            """
+            SELECT
+                id,
+                source_id,
+                source_identifier,
+                source_url,
+                title,
+                event_location,
+                event_start_date,
+                event_end_date,
+                registration_deadline
+            FROM opportunities
+            WHERE
+                (source_id = %s AND source_identifier = ANY(%s))
+                OR source_url = ANY(%s)
+            """,
+            (
+                source_id,
+                [item.source_identifier for item in items],
+                [item.source_url for item in items],
+            ),
         )
 
         existing = cur.fetchall()
@@ -285,22 +298,32 @@ def scraper_ingest(payload: ScraperIngestPayload):
 
             if not match["is_exact_source_match"]:
                 new_items.append(item)
+
             elif (
                 candidates[0]["title"] != item.title
                 or candidates[0].get("event_location") != (
-                    item.event_location if item.opportunity_type == "hackathon" else None
+                    item.event_location
+                    if item.opportunity_type == "hackathon"
+                    else None
                 )
                 or candidates[0].get("event_start_date") != (
-                    item.event_start_date if item.opportunity_type == "hackathon" else None
+                    item.event_start_date
+                    if item.opportunity_type == "hackathon"
+                    else None
                 )
                 or candidates[0].get("event_end_date") != (
-                    item.event_end_date if item.opportunity_type == "hackathon" else None
+                    item.event_end_date
+                    if item.opportunity_type == "hackathon"
+                    else None
                 )
                 or candidates[0].get("registration_deadline") != (
-                    item.registration_deadline if item.opportunity_type == "hackathon" else None
+                    item.registration_deadline
+                    if item.opportunity_type == "hackathon"
+                    else None
                 )
             ):
                 updates.append((item, candidates[0]["id"]))
+
             else:
                 counts["skipped"] += 1
 
@@ -356,48 +379,125 @@ def scraper_ingest(payload: ScraperIngestPayload):
 
                 org_ids[normalized_name] = cur.fetchone()["id"]
 
-        # 2c. Insert new opportunities.
+        # 2c. Insert new opportunities, including hackathon event details.
         if new_items:
             cur.executemany(
-                """INSERT INTO opportunities
-                   (organization_id, type, title, description, salary_text, location,
-                    event_location, event_start_date, event_end_date,
+                """
+                INSERT INTO opportunities (
+                    organization_id,
+                    type,
+                    title,
+                    description,
+                    salary_text,
+                    location,
+                    event_location,
+                    event_start_date,
+                    event_end_date,
                     registration_deadline,
-                    source_id, source_url, source_identifier, published_at,
-                    extraction_details)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                           %s, %s, %s, %s, %s)
-                   ON CONFLICT DO NOTHING""",
-                [(org_ids[norm[i.source_identifier]], i.opportunity_type, i.title,
-                  i.description, i.salary_text, i.location,
-                  i.event_location if i.opportunity_type == "hackathon" else None,
-                  i.event_start_date if i.opportunity_type == "hackathon" else None,
-                  i.event_end_date if i.opportunity_type == "hackathon" else None,
-                  i.registration_deadline if i.opportunity_type == "hackathon" else None,
-                  source_id, i.source_url,
-                  i.source_identifier, i.published_at or None,
-                  Jsonb({"experience_text": i.experience_text}))
-                 for i in new_items],
+                    source_id,
+                    source_url,
+                    source_identifier,
+                    published_at,
+                    extraction_details
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s, %s
+                )
+                ON CONFLICT DO NOTHING
+                """,
+                [
+                    (
+                        org_ids[norm[item.source_identifier]],
+                        item.opportunity_type,
+                        item.title,
+                        item.description,
+                        item.salary_text,
+                        item.location,
+                        (
+                            item.event_location
+                            if item.opportunity_type == "hackathon"
+                            else None
+                        ),
+                        (
+                            item.event_start_date
+                            if item.opportunity_type == "hackathon"
+                            else None
+                        ),
+                        (
+                            item.event_end_date
+                            if item.opportunity_type == "hackathon"
+                            else None
+                        ),
+                        (
+                            item.registration_deadline
+                            if item.opportunity_type == "hackathon"
+                            else None
+                        ),
+                        source_id,
+                        item.source_url,
+                        item.source_identifier,
+                        item.published_at or None,
+                        Jsonb(
+                            {
+                                "experience_text": item.experience_text
+                            }
+                        ),
+                    )
+                    for item in new_items
+                ],
             )
 
             counts["inserted"] = cur.rowcount
             counts["skipped"] += len(new_items) - cur.rowcount
 
-        # 2d. Update changed opportunities.
+        # 2d. Update changed opportunities, including event details.
         if updates:
             cur.executemany(
-                """UPDATE opportunities SET title = %s, description = COALESCE(%s, description),
-                   salary_text = COALESCE(%s, salary_text), location = COALESCE(%s, location),
-                   event_location = %s, event_start_date = %s, event_end_date = %s,
-                   registration_deadline = %s,
-                   updated_at = (NOW() AT TIME ZONE 'UTC') WHERE id = %s""",
-                [(i.title, i.description, i.salary_text, i.location,
-                  i.event_location if i.opportunity_type == "hackathon" else None,
-                  i.event_start_date if i.opportunity_type == "hackathon" else None,
-                  i.event_end_date if i.opportunity_type == "hackathon" else None,
-                  i.registration_deadline if i.opportunity_type == "hackathon" else None,
-                  oid)
-                 for i, oid in updates],
+                """
+                UPDATE opportunities
+                SET
+                    title = %s,
+                    description = COALESCE(%s, description),
+                    salary_text = COALESCE(%s, salary_text),
+                    location = COALESCE(%s, location),
+                    event_location = %s,
+                    event_start_date = %s,
+                    event_end_date = %s,
+                    registration_deadline = %s,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+                """,
+                [
+                    (
+                        item.title,
+                        item.description,
+                        item.salary_text,
+                        item.location,
+                        (
+                            item.event_location
+                            if item.opportunity_type == "hackathon"
+                            else None
+                        ),
+                        (
+                            item.event_start_date
+                            if item.opportunity_type == "hackathon"
+                            else None
+                        ),
+                        (
+                            item.event_end_date
+                            if item.opportunity_type == "hackathon"
+                            else None
+                        ),
+                        (
+                            item.registration_deadline
+                            if item.opportunity_type == "hackathon"
+                            else None
+                        ),
+                        opportunity_id,
+                    )
+                    for item, opportunity_id in updates
+                ],
             )
 
             counts["updated"] = len(updates)

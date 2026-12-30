@@ -1,3 +1,5 @@
+
+
 """
 Human Approval and Dispatch Endpoints.
 """
@@ -50,14 +52,26 @@ def _update_message_status(message_id: str, message_status: str) -> None:
             )
 
 
-def _provider_status_to_message_status(provider_status: Optional[str]) -> str:
+def _provider_status_to_message_status(
+    provider_status: Optional[str],
+) -> str:
     normalized = (provider_status or "").strip().lower()
+
     if normalized == "delivered":
         return "sent"
+
     if normalized in {"processed", "deferred", "queued"}:
         return "queued"
-    if normalized in {"bounce", "bounced", "blocked", "dropped", "failed"}:
+
+    if normalized in {
+        "bounce",
+        "bounced",
+        "blocked",
+        "dropped",
+        "failed",
+    }:
         return "failed"
+
     return "unknown"
 
 
@@ -67,18 +81,24 @@ def _reconcile_existing_message(
     provider: EmailProviderClient,
 ) -> dict:
     message_id, recipient, message_status, sent_at = message
+
     if message_status in {"queued", "unknown"}:
         result = provider.check_status(
             recipient,
-            (sent_at or datetime.now(timezone.utc)) - timedelta(seconds=30),
+            (sent_at or datetime.now(timezone.utc))
+            - timedelta(seconds=30),
             tracking_id=idempotency_key,
         )
+
         if result.outcome is StatusCheckOutcome.CONFIRMED_FOUND:
-            message_status = _provider_status_to_message_status(result.status)
+            message_status = _provider_status_to_message_status(
+                result.status
+            )
         else:
-            # An empty Activity result can mean indexing lag, so it is not
-            # evidence that a second send is safe.
+            # An empty Activity result can mean indexing lag.
+            # It is not evidence that a second send is safe.
             message_status = "unknown"
+
         _update_message_status(message_id, message_status)
 
     response = {
@@ -88,6 +108,7 @@ def _reconcile_existing_message(
         "sent_at": sent_at.isoformat() if sent_at else None,
         "reconciled": True,
     }
+
     if message_status in {"queued", "unknown"}:
         status_code = status.HTTP_409_CONFLICT
         code = (
@@ -95,6 +116,7 @@ def _reconcile_existing_message(
             if message_status == "queued"
             else "DISPATCH_OUTCOME_UNKNOWN"
         )
+
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
             content={
@@ -102,18 +124,25 @@ def _reconcile_existing_message(
                 "code": code,
                 "message_id": str(message_id),
                 "dispatch_status": message_status,
-                "message": "The message was not resent; reconcile delivery before retrying.",
+                "message": (
+                    "The message was not resent; reconcile delivery "
+                    "before retrying."
+                ),
             },
         )
+
     return response
 
 
 @router.post("/approvals")
 def approve_draft(
     payload: ApprovalRequest,
-    current_user: dict = Depends(require_roles(["admin", "campaign_manager"])),
+    current_user: dict = Depends(
+        require_roles(["admin", "campaign_manager"])
+    ),
 ):
     """Persist approval for the exact draft recipient and content."""
+
     with transaction() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -128,7 +157,9 @@ def approve_draft(
                 """,
                 (payload.draft_id,),
             )
+
             draft = cur.fetchone()
+
             if not draft:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
@@ -136,32 +167,48 @@ def approve_draft(
                 )
 
             recipient, saved_subject, saved_body, ai_output = draft
+
             if not payload.approved:
                 cur.execute(
                     """
                     UPDATE approvals
                     SET revoked_at = CURRENT_TIMESTAMP
-                    WHERE draft_id = %s AND revoked_at IS NULL
+                    WHERE draft_id = %s
+                      AND revoked_at IS NULL
                     """,
                     (payload.draft_id,),
                 )
+
                 cur.execute(
-                    "UPDATE campaign_drafts SET status = 'rejected' WHERE id = %s",
+                    """
+                    UPDATE campaign_drafts
+                    SET status = 'rejected'
+                    WHERE id = %s
+                    """,
                     (payload.draft_id,),
                 )
-                return {"status": "rejected", "draft_id": payload.draft_id}
 
-            ai_output = ai_output if isinstance(ai_output, dict) else {}
+                return {
+                    "status": "rejected",
+                    "draft_id": payload.draft_id,
+                }
+
+            ai_output = (
+                ai_output if isinstance(ai_output, dict) else {}
+            )
+
             subject = (
                 payload.edited_subject
                 if payload.edited_subject is not None
                 else (saved_subject or ai_output.get("subject", ""))
             )
+
             body = (
                 payload.edited_body
                 if payload.edited_body is not None
                 else (saved_body or ai_output.get("body", ""))
             )
+
             if (
                 not isinstance(subject, str)
                 or not isinstance(body, str)
@@ -171,10 +218,14 @@ def approve_draft(
             ):
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail="Draft subject must be 1-80 characters and body must not be empty.",
+                    detail=(
+                        "Draft subject must be 1-80 characters "
+                        "and body must not be empty."
+                    ),
                 )
 
             recipient = recipient.strip().lower()
+
             content_hash = hashlib.sha256(
                 f"{recipient}:{subject}:{body}".encode("utf-8")
             ).hexdigest()
@@ -183,10 +234,12 @@ def approve_draft(
                 """
                 UPDATE approvals
                 SET revoked_at = CURRENT_TIMESTAMP
-                WHERE draft_id = %s AND revoked_at IS NULL
+                WHERE draft_id = %s
+                  AND revoked_at IS NULL
                 """,
                 (payload.draft_id,),
             )
+
             cur.execute(
                 """
                 UPDATE campaign_drafts
@@ -198,14 +251,26 @@ def approve_draft(
                 """,
                 (subject, body, payload.draft_id),
             )
+
             cur.execute(
                 """
-                INSERT INTO approvals (draft_id, approved_by, recipient, content_hash)
+                INSERT INTO approvals (
+                    draft_id,
+                    approved_by,
+                    recipient,
+                    content_hash
+                )
                 VALUES (%s, %s, %s, %s)
                 RETURNING id, approved_at
                 """,
-                (payload.draft_id, current_user["id"], recipient, content_hash),
+                (
+                    payload.draft_id,
+                    current_user["id"],
+                    recipient,
+                    content_hash,
+                ),
             )
+
             approval_id, approved_at = cur.fetchone()
 
     return {
@@ -220,10 +285,15 @@ def approve_draft(
 @router.post("/dispatch/send")
 def send_approved_message(
     payload: SendRequest,
-    current_user: dict = Depends(require_roles(["admin", "campaign_manager"])),
+    current_user: dict = Depends(
+        require_roles(["admin", "campaign_manager"])
+    ),
 ):
     """Validate, persist a reservation, then make one provider send attempt."""
+
     provider = EmailProviderClient()
+
+    # Check whether this idempotency key was already processed.
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -234,12 +304,17 @@ def send_approved_message(
                 """,
                 (payload.idempotency_key,),
             )
+
             existing = cur.fetchone()
+
     if existing:
         return _reconcile_existing_message(
-            existing, payload.idempotency_key, provider
+            existing,
+            payload.idempotency_key,
+            provider,
         )
 
+    # Validate and reserve the message in one database transaction.
     with transaction() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -248,16 +323,20 @@ def send_approved_message(
                 FROM campaign_drafts d
                 JOIN contact_methods cm
                   ON cm.id = d.recipient_contact_method_id
-                WHERE d.id = %s AND cm.kind = 'email'
+                WHERE d.id = %s
+                  AND cm.kind = 'email'
                 """,
                 (payload.draft_id,),
             )
+
             recipient_row = cur.fetchone()
+
             if not recipient_row:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="Draft or email recipient was not found.",
                 )
+
             recipient = recipient_row[0]
 
         validation = validate_before_send(
@@ -266,6 +345,7 @@ def send_approved_message(
             payload.idempotency_key,
             connection=conn,
         )
+
         if not validation["allowed"]:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -275,52 +355,88 @@ def send_approved_message(
         settings = get_settings()
         unsubscribe_url = settings.EMAIL_UNSUBSCRIBE_URL
         unsubscribe_parts = urlsplit(unsubscribe_url or "")
-        if unsubscribe_parts.scheme != "https" or not unsubscribe_parts.netloc:
+
+        if (
+            unsubscribe_parts.scheme != "https"
+            or not unsubscribe_parts.netloc
+        ):
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="A valid HTTPS EMAIL_UNSUBSCRIBE_URL is required.",
+                detail=(
+                    "A valid HTTPS EMAIL_UNSUBSCRIBE_URL is required."
+                ),
             )
+
         if not provider.api_key:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="EMAIL_PROVIDER_API_KEY is not configured.",
             )
+
         if provider.from_address.lower().endswith(
-            ("example.com", "example.org", "example.net", ".test", ".invalid")
+            (
+                "example.com",
+                "example.org",
+                "example.net",
+                ".test",
+                ".invalid",
+            )
         ):
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="EMAIL_FROM_ADDRESS must be a verified sender address.",
+                detail=(
+                    "EMAIL_FROM_ADDRESS must be a verified sender address."
+                ),
             )
 
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT d.campaign_id, d.edited_subject, d.edited_body,
-                       d.ai_output, a.id, cm.value
+                SELECT d.campaign_id,
+                       d.edited_subject,
+                       d.edited_body,
+                       d.ai_output,
+                       a.id,
+                       cm.value
                 FROM campaign_drafts d
                 JOIN contact_methods cm
                   ON cm.id = d.recipient_contact_method_id
                 JOIN approvals a
-                  ON a.draft_id = d.id AND a.revoked_at IS NULL
-                WHERE d.id = %s AND cm.kind = 'email'
+                  ON a.draft_id = d.id
+                 AND a.revoked_at IS NULL
+                WHERE d.id = %s
+                  AND cm.kind = 'email'
                 ORDER BY a.approved_at DESC
                 LIMIT 1
                 FOR UPDATE OF d
                 """,
                 (payload.draft_id,),
             )
+
             approved_draft = cur.fetchone()
+
             if not approved_draft:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="No valid approval exists for this draft.",
                 )
 
-            _, subject, body, ai_output, approval_id, recipient = approved_draft
-            ai_output = ai_output if isinstance(ai_output, dict) else {}
+            (
+                _,
+                subject,
+                body,
+                ai_output,
+                approval_id,
+                recipient,
+            ) = approved_draft
+
+            ai_output = (
+                ai_output if isinstance(ai_output, dict) else {}
+            )
+
             subject = subject or ai_output.get("subject", "")
             body = body or ai_output.get("body", "")
+
             if (
                 not isinstance(subject, str)
                 or not isinstance(body, str)
@@ -332,11 +448,16 @@ def send_approved_message(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="Approved subject or body is invalid.",
                 )
+
             cur.execute(
                 """
                 INSERT INTO outreach_messages (
-                    draft_id, approval_id, recipient, idempotency_key,
-                    provider, status
+                    draft_id,
+                    approval_id,
+                    recipient,
+                    idempotency_key,
+                    provider,
+                    status
                 )
                 VALUES (%s, %s, %s, %s, 'sendgrid', 'queued')
                 ON CONFLICT (idempotency_key) DO NOTHING
@@ -349,14 +470,18 @@ def send_approved_message(
                     payload.idempotency_key,
                 ),
             )
+
             reservation = cur.fetchone()
+
             if not reservation:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="This message has already been processed.",
                 )
+
             message_id = reservation[0]
 
+    # Make exactly one provider send attempt after the reservation commits.
     try:
         result = provider.send(
             to=recipient.strip().lower(),
@@ -365,9 +490,14 @@ def send_approved_message(
             unsubscribe_url=unsubscribe_url,
             tracking_id=payload.idempotency_key,
         )
+
     except EmailProviderAPIError as exc:
-        message_status = "failed" if exc.status_code < 500 else "unknown"
+        message_status = (
+            "failed" if exc.status_code < 500 else "unknown"
+        )
+
         _update_message_status(message_id, message_status)
+
         return JSONResponse(
             status_code=status.HTTP_502_BAD_GATEWAY,
             content={
@@ -378,8 +508,10 @@ def send_approved_message(
                 "message": str(exc),
             },
         )
+
     except EmailProviderError as exc:
         _update_message_status(message_id, "unknown")
+
         return JSONResponse(
             status_code=status.HTTP_502_BAD_GATEWAY,
             content={
@@ -390,13 +522,16 @@ def send_approved_message(
                 "message": str(exc),
             },
         )
+
     except ValueError as exc:
         _update_message_status(message_id, "failed")
+
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
 
+    # Record the successful provider response.
     with transaction() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -410,6 +545,7 @@ def send_approved_message(
                 """,
                 (result.get("provider_message_id"), message_id),
             )
+
             sent_at = cur.fetchone()[0]
 
     return {
